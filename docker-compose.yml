@@ -1,0 +1,163 @@
+services:
+  # --- MQTT-брокер ---
+  mosquitto:
+    image: eclipse-mosquitto:2.0
+    container_name: mosquitto
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+      - "9001:9001"
+    volumes:
+      - ./mosquitto/config:/mosquitto/config
+      - ./mosquitto/data:/mosquitto/data
+      - ./mosquitto/log:/mosquitto/log
+    networks:
+      - robot-net
+
+  # --- Ollama: LLM ---
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    networks:
+      - robot-net
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # --- Whisper: STT (распознавание речи) ---
+  whisper:
+    image: hwdsl2/whisper-server:latest
+    container_name: whisper
+    restart: unless-stopped
+    ports:
+      - "9000:9000"
+    environment:
+      - WHISPER_MODEL=small              # ← было base
+      - WHISPER_LANGUAGE=ru
+      - WHISPER_COMPUTE_TYPE=int8         # ← квантование, меньше памяти
+      - WHISPER_DEVICE=cpu                # ← явно CPU, чтобы не трогать GPU
+    volumes:
+      - whisper_data:/var/lib/whisper
+    networks:
+      - robot-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 180s                  # medium грузится дольше
+  # --- Piper: TTS (синтез речи) ---
+  piper:
+    image: kamilkrawiec/piper-openai-tts:latest
+    container_name: piper
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    environment:
+      - PORT=5000
+    volumes:
+      - piper_data:/data
+    networks:
+      - robot-net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/docs')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+  # --- MediaMTX: приём видео/аудио с планшета ---
+  mediamtx:
+    image: bluenviron/mediamtx:1
+    container_name: mediamtx
+    restart: unless-stopped
+    ports:
+      - "8554:8554"
+      - "8889:8889"
+      - "8888:8888"
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
+    environment:
+      - MTX_RTSPTRANSPORTS=tcp
+      - MTX_WEBRTCADDITIONALHOSTS=10.42.0.1
+    networks:
+      - robot-net
+
+  # --- Оркестратор ---
+  orchestrator:
+    build: ./orchestrator
+    container_name: orchestrator
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - MQTT_HOST=mosquitto
+      - MQTT_PORT=1883
+      - MQTT_USER=${MQTT_USER}
+      - MQTT_PASSWORD=${MQTT_PASSWORD}
+      - OLLAMA_HOST=http://ollama:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL}
+      - WHISPER_HOST=http://whisper:9000
+      - WHISPER_LANGUAGE=${WHISPER_LANGUAGE}
+      - PIPER_HOST=http://piper:5000
+      - PIPER_VOICE=${PIPER_VOICE}
+      - MEDIAMTX_HOST=mediamtx
+    volumes:
+      - ./knowledge:/app/knowledge:ro
+      - ./faces:/app/faces:ro
+      - ./gestures:/app/gestures:ro
+      - ./greetings:/app/greetings:ro       # ← убедитесь, что эта строка есть
+    networks:
+      - robot-net
+    depends_on:
+      mosquitto:
+        condition: service_started
+      ollama:
+        condition: service_healthy
+      whisper:
+        condition: service_healthy
+      piper:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+  # --- Nginx: HTTPS-прокси + статика ---
+  nginx:
+    image: nginx:alpine
+    container_name: nginx
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+      - ./web:/usr/share/nginx/html:ro
+    networks:
+      - robot-net
+    depends_on:
+      - orchestrator
+volumes:
+  ollama_data:
+  whisper_data:
+  piper_data:
+
+networks:
+  robot-net:
+    driver: bridge

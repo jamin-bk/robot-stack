@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Голос робота</title>
+<style>
+  body { font-family: sans-serif; padding: 16px; background: #111; color: #eee; }
+  button { padding: 14px; font-size: 16px; width: 100%; box-sizing: border-box;
+           border: none; border-radius: 8px; margin: 6px 0; cursor: pointer; }
+  #listen { background: #333; color: white; }
+  #listen.on { background: #0a0; }
+  #rec { background: #c33; color: white; }
+  #send { background: #2a7; color: white; }
+  #log { margin-top: 12px; padding: 12px; background: #222; border-radius: 8px;
+         font-family: monospace; font-size: 13px; white-space: pre-wrap;
+         min-height: 120px; max-height: 45vh; overflow-y: auto; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row > input { flex: 1; padding: 12px; font-size: 15px;
+                 border-radius: 8px; border: 1px solid #444;
+                 background: #222; color: #eee; box-sizing: border-box; }
+  .row > button { width: auto; }
+  #level { height: 8px; background: #333; border-radius: 4px; margin: 8px 0; overflow: hidden; }
+  #level-fill { height: 100%; width: 0%; background: #0a0; transition: width 0.05s; }
+  .status-badge { display: inline-block; padding: 3px 8px; border-radius: 4px;
+                  font-size: 12px; background: #333; margin-left: 8px; }
+  .status-badge.rec { background: #c33; }
+  .status-badge.play { background: #37a; }
+  .status-badge.cooldown { background: #a83; }
+  .state-badge { display: inline-block; padding: 3px 8px; border-radius: 4px;
+                 font-size: 11px; background: #444; margin-left: 6px;
+                 font-family: monospace; }
+</style>
+</head>
+<body>
+  <h2>🎤 Робот <span id="badge" class="status-badge">выкл</span><span id="state-badge" class="state-badge">idle</span></h2>
+
+  <button id="listen">▶️ Включить слушание</button>
+
+  <div id="level"><div id="level-fill"></div></div>
+
+  <details>
+    <summary style="cursor:pointer; margin: 8px 0;">Ручной режим</summary>
+    <button id="rec">🎤 Нажми и держи — говори</button>
+    <div class="row">
+      <input id="text" value="Привет, я робот!" />
+      <button id="send">💬 Сказать</button>
+    </div>
+  </details>
+
+  <div id="log">Готов к работе.</div>
+
+<script>
+const BASE = '/api';
+const logEl  = document.getElementById('log');
+const recBtn = document.getElementById('rec');
+const sendBtn = document.getElementById('send');
+const listenBtn = document.getElementById('listen');
+const textEl = document.getElementById('text');
+const badge = document.getElementById('badge');
+const stateBadge = document.getElementById('state-badge');
+const levelFill = document.getElementById('level-fill');
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  logEl.textContent += `\n[${t}] ${msg}`;
+  logEl.scrollTop = logEl.scrollHeight;
+  console.log(msg);
+}
+
+function setBadge(text, cls='') {
+  badge.textContent = text;
+  badge.className = 'status-badge ' + cls;
+}
+
+// ================= СОСТОЯНИЕ ДИАЛОГА =================
+let dialogState = 'idle';   // idle | recording | processing | robot_speaking | cooldown
+const COOLDOWN_MS = 700;
+
+function setDialogState(s) {
+  dialogState = s;
+  stateBadge.textContent = s;
+  console.log('[STATE]', s);
+}
+
+// ================= WEB AUDIO =================
+let audioCtx = null;
+function ensureAudioCtx() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+
+let _playingSource = null;
+
+async function playBlob(blob) {
+  const ctx = ensureAudioCtx();
+  const arrayBuf = await blob.arrayBuffer();
+  const audioBuf = await ctx.decodeAudioData(arrayBuf);
+
+  if (_playingSource) {
+    try { _playingSource.stop(); } catch (e) {}
+    _playingSource = null;
+  }
+
+  const source = ctx.createBufferSource();
+  source.buffer = audioBuf;
+  source.connect(ctx.destination);
+  source.start();
+  _playingSource = source;
+
+  setDialogState('robot_speaking');
+  setBadge('робот говорит', 'play');
+
+  return new Promise(resolve => {
+    source.onended = () => {
+      if (_playingSource === source) _playingSource = null;
+      resolve();
+    };
+  });
+}
+
+// ================= TTS =================
+async function speak(text) {
+  log(`[TTS] "${text}"`);
+  const r = await fetch(BASE + '/tts', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({text})
+  });
+  if (!r.ok) throw new Error('TTS HTTP ' + r.status);
+  await playBlob(await r.blob());
+}
+
+// ================= ПОЛНЫЙ ДИАЛОГ =================
+async function fullDialog(blob) {
+  setDialogState('processing');
+  setBadge('обработка', 'play');
+
+  try {
+    log(`[STT] Отправка ${blob.size} байт...`);
+    const sttResp = await fetch(BASE + '/stt', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/octet-stream'},
+      body: blob
+    });
+    if (!sttResp.ok) throw new Error('STT HTTP ' + sttResp.status);
+    const sttData = await sttResp.json();
+    const userText = (sttData.text || '').trim();
+    log('[STT] Ты сказал: ' + userText);
+    if (!userText) {
+      setDialogState('idle');
+      if (vad.enabled) setBadge('слушаю', 'rec');
+      return;
+    }
+
+    log('[LLM] Думаю...');
+    const chatResp = await fetch(BASE + '/chat', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text: userText})
+    });
+    if (!chatResp.ok) throw new Error('LLM HTTP ' + chatResp.status);
+    const chatData = await chatResp.json();
+    const reply = (chatData.response || '').trim();
+    log('[LLM] Ответ: ' + reply);
+    if (!reply) {
+      setDialogState('idle');
+      if (vad.enabled) setBadge('слушаю', 'rec');
+      return;
+    }
+
+    log('[TTS] Синтез...');
+    const ttsResp = await fetch(BASE + '/tts', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text: reply})
+    });
+    if (!ttsResp.ok) throw new Error('TTS HTTP ' + ttsResp.status);
+    await playBlob(await ttsResp.blob());
+    log('[TTS] OK');
+  } catch (e) {
+    log('[!] Ошибка: ' + e.message);
+    console.error(e);
+  } finally {
+    // После робота — короткая пауза, чтобы эхо затихло
+    setDialogState('cooldown');
+    setBadge('пауза', 'cooldown');
+    setTimeout(() => {
+      if (dialogState === 'cooldown') {
+        setDialogState('idle');
+        if (vad.enabled) setBadge('слушаю', 'rec');
+        else setBadge('выкл');
+      }
+    }, COOLDOWN_MS);
+  }
+}
+
+// ================= VAD =================
+const vad = {
+  enabled: false,
+  stream: null,
+  analyser: null,
+  sourceNode: null,
+  buffer: null,
+
+  isSpeaking: false,
+  speechStartTs: 0,
+  silenceStartTs: 0,
+  chunks: [],
+  recorder: null,
+
+  ENERGY_THRESHOLD: 0.025,
+  SPEECH_MIN_MS: 80,
+  SILENCE_END_MS: 900,
+  MIN_UTTERANCE_MS: 500,
+  NOISE_FLOOR_SAMPLES: 20,
+  noiseSamples: [],
+  calibrated: false,
+
+  async start() {
+    if (this.enabled) return;
+    try {
+      this.stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1
+        }
+      });
+    } catch (e) {
+      log('[VAD] Микрофон недоступен: ' + e.message);
+      return;
+    }
+
+    const ctx = ensureAudioCtx();
+    this.sourceNode = ctx.createMediaStreamSource(this.stream);
+    this.analyser = ctx.createAnalyser();
+    this.analyser.fftSize = 1024;
+    this.sourceNode.connect(this.analyser);
+    this.buffer = new Float32Array(this.analyser.fftSize);
+
+    this.recorder = new MediaRecorder(this.stream);
+    this.recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) this.chunks.push(ev.data);
+    };
+    this.recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) this.chunks.push(ev.data);
+    };
+    this.recorder.onstop = async () => {
+      // Микрофон НЕ закрываем — он переиспользуется
+      const blob = new Blob(this.chunks, {type: 'audio/webm'});
+      this.chunks = [];
+      log(`[VAD] Фраза: ${blob.size} байт`);
+      if (blob.size < 4000) {
+        log(`[VAD] Отброшено: слишком коротко`);
+        setDialogState('idle');
+        if (vad.enabled) setBadge('слушаю', 'rec');
+        return;
+      }
+      await fullDialog(blob);
+    };
+    this.enabled = true;
+    this.calibrated = false;
+    this.noiseSamples = [];
+    this.isSpeaking = false;
+    this.speechStartTs = 0;
+    this.silenceStartTs = 0;
+
+    setDialogState('idle');
+    this._tick = this._tick.bind(this);
+    this._raf = requestAnimationFrame(this._tick);
+
+    listenBtn.classList.add('on');
+    listenBtn.textContent = '⏸️ Выключить слушание';
+    setBadge('калибровка...', 'rec');
+    log('[VAD] Включено, калибровка шума...');
+  },
+
+  stop() {
+    this.enabled = false;
+    if (this._raf) cancelAnimationFrame(this._raf);
+    if (this.recorder && this.recorder.state === 'recording') {
+      try { this.recorder.stop(); } catch (e) {}
+    }
+    if (this.stream) {
+      this.stream.getTracks().forEach(t => t.stop());
+      this.stream = null;
+    }
+    this.analyser = null;
+    this.sourceNode = null;
+    listenBtn.classList.remove('on');
+    listenBtn.textContent = '▶️ Включить слушание';
+    setBadge('выкл');
+    setDialogState('idle');
+    levelFill.style.width = '0%';
+    log('[VAD] Выключено');
+  },
+  
+  _onRecorderStop: async function() {
+    const blob = new Blob(this.chunks, {type: 'audio/webm'});
+    this.chunks = [];
+    log(`[VAD] Фраза: ${blob.size} байт`);
+    if (blob.size < 4000) {
+      log(`[VAD] Отброшено: слишком коротко`);
+      setDialogState('idle');
+      if (vad.enabled) setBadge('слушаю', 'rec');
+      return;
+    }
+    await fullDialog(blob);
+  },
+  _tick() {
+    if (!this.enabled) return;
+    this._raf = requestAnimationFrame(this._tick);
+
+    if (!this.analyser) return;
+
+    // Слушаем ТОЛЬКО в idle или recording
+    if (dialogState !== 'idle' && dialogState !== 'recording') {
+      levelFill.style.width = '0%';
+      return;
+    }
+
+    this.analyser.getFloatTimeDomainData(this.buffer);
+
+    let sum = 0;
+    for (let i = 0; i < this.buffer.length; i++) sum += this.buffer[i] * this.buffer[i];
+    const rms = Math.sqrt(sum / this.buffer.length);
+
+    const lvl = Math.min(100, rms * 400);
+    levelFill.style.width = lvl + '%';
+    levelFill.style.background = rms > this.ENERGY_THRESHOLD ? '#0a0' : '#555';
+
+    if (!this.calibrated) {
+      this.noiseSamples.push(rms);
+      if (this.noiseSamples.length >= this.NOISE_FLOOR_SAMPLES) {
+        const avg = this.noiseSamples.reduce((a,b)=>a+b,0) / this.noiseSamples.length;
+        this.ENERGY_THRESHOLD = Math.max(0.010, avg * 2.2 + 0.006);
+        this.calibrated = true;
+        log(`[VAD] Порог: ${this.ENERGY_THRESHOLD.toFixed(4)} (шум ${avg.toFixed(4)})`);
+        setBadge('слушаю', 'rec');
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const loud = rms > this.ENERGY_THRESHOLD;
+
+    if (loud) {
+      if (!this.isSpeaking) {
+        if (!this.speechStartTs) this.speechStartTs = now;
+        if (now - this.speechStartTs >= this.SPEECH_MIN_MS) {
+          this.isSpeaking = true;
+          this.silenceStartTs = 0;
+          this.chunks = [];
+
+          // Создаём НОВЫЙ MediaRecorder при каждой записи — старый уже израсходован
+          try {
+            this.recorder = new MediaRecorder(this.stream);
+            this.recorder.ondataavailable = (ev) => {
+              if (ev.data && ev.data.size > 0) this.chunks.push(ev.data);
+            };
+            this.recorder.onstop = this._onRecorderStop.bind(this);
+            this.recorder.start(200);
+          } catch (e) {
+            log('[VAD] Ошибка старта записи: ' + e.message);
+            setDialogState('idle');
+            return;
+          }
+
+          setDialogState('recording');
+          log('[VAD] 🎙️ Старт записи');
+          setBadge('запись', 'rec');
+        }
+      } else {
+        this.silenceStartTs = 0;
+      }
+    } else {
+      if (this.isSpeaking) {
+        if (!this.silenceStartTs) this.silenceStartTs = now;
+        if (now - this.silenceStartTs >= this.SILENCE_END_MS) {
+          this.isSpeaking = false;
+          this.speechStartTs = 0;
+          this.silenceStartTs = 0;
+          log('[VAD] ⏹️ Конец записи');
+          try { this.recorder.stop(); } catch (e) {}
+          setBadge('обработка', 'play');
+        }
+      } else {
+        this.speechStartTs = 0;
+      }
+    }
+  }
+};
+
+listenBtn.addEventListener('click', async () => {
+  ensureAudioCtx();
+  if (vad.enabled) vad.stop();
+  else await vad.start();
+});
+
+// ================= РУЧНОЙ РЕЖИМ =================
+sendBtn.addEventListener('click', async () => {
+  ensureAudioCtx();
+  const text = textEl.value.trim();
+  if (!text) return;
+  try { await speak(text); } catch (e) { log('[TTS] Ошибка: ' + e.message); }
+});
+
+let recBtn_recorder = null;
+let recBtn_chunks = [];
+recBtn.addEventListener('pointerdown', async (e) => {
+  e.preventDefault();
+  ensureAudioCtx();
+  if (dialogState !== 'idle') {
+    log('[REC] Робот занят, подождите');
+    return;
+  }
+  if (recBtn_recorder && recBtn_recorder.state === 'recording') return;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+    recBtn_recorder = new MediaRecorder(stream);
+    recBtn_chunks = [];
+    recBtn_recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) recBtn_chunks.push(ev.data);
+    };
+    recBtn_recorder.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop());
+      const blob = new Blob(recBtn_chunks, {type: recBtn_recorder.mimeType || 'audio/webm'});
+      log(`[REC] Записано ${blob.size} байт`);
+      if (blob.size < 1000) {
+        setDialogState('idle');
+        return;
+      }
+      await fullDialog(blob);
+    };
+    recBtn_recorder.start(250);
+    setDialogState('recording');
+    recBtn.textContent = '🔴 Идёт запись...';
+  } catch (err) {
+    log('[REC] Микрофон недоступен: ' + err.message);
+  }
+});
+recBtn.addEventListener('pointerup', (e) => {
+  e.preventDefault();
+  if (recBtn_recorder && recBtn_recorder.state === 'recording') {
+    recBtn_recorder.stop();
+    recBtn.textContent = '🎤 Нажми и держи — говори';
+  }
+});
+
+// ================= WEBSOCKET СОБЫТИЯ =================
+function connectEventsWS() {
+  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsUrl = `${wsProto}//${location.host}/api/ws/events`;
+  const ws = new WebSocket(wsUrl);
+
+  ws.onopen = () => log('[WS] Подключено');
+  ws.onclose = () => { log('[WS] Отключено, reconnect...'); setTimeout(connectEventsWS, 3000); };
+  ws.onerror = () => log('[WS] Ошибка');
+
+  ws.onmessage = async (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      log(`[WS] ${msg.type}`);
+
+            if (msg.type === 'greeting') {
+        // Приветствие приоритетнее диалога: прерываем всё, что идёт
+        log('[GREETING] Приоритетное приветствие — прерываю текущее');
+        // Если идёт запись — принудительно стопаем
+        if (vad.recorder && vad.recorder.state === 'recording') {
+          try { vad.recorder.stop(); } catch (e) {}
+        }
+        // Сбрасываем буфер и флаги VAD
+        vad.chunks = [];
+        vad.isSpeaking = false;
+        vad.speechStartTs = 0;
+        vad.silenceStartTs = 0;
+        try {
+          if (msg.audio_url) {
+            log(`[GREETING] Проигрываю ${msg.audio_url}`);
+            const r = await fetch(msg.audio_url);
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            await playBlob(await r.blob());
+          } else if (msg.parts) {
+            const r = await fetch(BASE + '/tts_multilang', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({parts: msg.parts})
+            });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            await playBlob(await r.blob());
+          } else if (msg.text) {
+            await speak(msg.text);
+          }
+          log('[GREETING] Озвучено');
+
+          setDialogState('cooldown');
+          setBadge('пауза', 'cooldown');
+          setTimeout(() => {
+            if (dialogState === 'cooldown') {
+              setDialogState('idle');
+              if (vad.enabled) setBadge('слушаю', 'rec');
+            }
+          }, COOLDOWN_MS);
+        } catch (e) {
+          log('[GREETING] Ошибка: ' + e.message);
+        }
+      }
+    } catch (e) {
+      log('[WS] Ошибка: ' + e.message);
+    }
+  };
+}
+connectEventsWS();
+</script>
+</body>
+</html>

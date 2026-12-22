@@ -1,0 +1,6 @@
+{
+  "name": "home",
+  "servos": ["1", "2", "3", "4", "5"],
+  "keyframes": [],
+  "post_action": "detach"
+}

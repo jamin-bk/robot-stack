@@ -1,0 +1,10 @@
+{
+  "name": "handshake",
+  "servos": ["1", "2", "3", "4", "5"],
+  "keyframes": [
+    { "angles": [ 0, 54, 0, 147, 90], "duration_ms": 2000 },
+    { "angles": [20, 54, 0, 151, 90], "duration_ms": 800 },
+    { "angles": [ 0, 54, 0, 150, 90], "duration_ms": 800 },
+    { "angles": [ 0, 54, 0, 180, 90], "duration_ms": 800 }
+  ]
+}

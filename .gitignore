@@ -1,0 +1,11 @@
+mosquitto/config/passwd
+mosquitto/data/
+mosquitto/log/
+.env
+models/
+*.wav
+__pycache__/
+.env
+models/
+.wav
+__pycache__/
